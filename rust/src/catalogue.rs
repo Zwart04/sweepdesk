@@ -129,6 +129,7 @@ pub static ID: &[(&str, &str)] = &[
     ("Later", "Nanti"),
     ("Restart", "Mulai ulang"),
     ("Dismiss", "Tutup"),
+    ("Something went wrong", "Terjadi kesalahan"),
     ("Update failed", "Pembaruan gagal"),
     ("Open release page", "Buka halaman rilis"),
     ("{count} extra dependencies", "{count} dependensi tambahan"),

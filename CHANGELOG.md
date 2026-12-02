@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.6
+
+- The first scan no longer looks like a frozen window: the inventory shows animated placeholder rows, the details pane sketches the item it is about to show, and the refresh button becomes a small spinner. All animation runs from one 30 fps tick that stops as soon as the scan or update ends, so an idle window uses no timers.
+- Updates and scans report motion instead of static text: the update banner spins while checking, downloading, and installing, and the progress bar keeps moving during long operations.
+- Cut per-icon work during scan and redraws. Theme directories are listed once per process, repeated icon names are deduplicated before preloading, and the icon cache is locked once per lookup instead of twice.
+- Typing in the search box no longer allocates four lowercased strings per app on every keystroke; search keys are built once per scan. Category counts and the source list are cached and only recomputed when the inventory or the system-package setting changes.
+- Trimmed the bundled logo from 906 kB to 84 kB.
+
 ## 0.6.5
 
 - Redesigned the removal screen for people who are new to Linux. Instead of dropping a `pkexec apt-get` command and its raw output on the page, the review now says what will happen in plain words, names the packages that will be removed, and keeps the commands and raw log behind a collapsed **Technical details** button.

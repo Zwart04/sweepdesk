@@ -67,13 +67,30 @@ fn theme_roots() -> Vec<PathBuf> {
     ]
 }
 
-fn pixmap_roots() -> Vec<PathBuf> {
-    vec![
-        data_home().join("pixmaps"),
-        home().join(".local/share/pixmaps"),
-        PathBuf::from("/usr/local/share/pixmaps"),
-        PathBuf::from("/usr/share/pixmaps"),
-    ]
+/// Theme directories are read once per process instead of once per icon lookup.
+fn theme_catalog() -> &'static [(PathBuf, Vec<String>)] {
+    static CATALOG: OnceLock<Vec<(PathBuf, Vec<String>)>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        theme_roots()
+            .into_iter()
+            .map(|root| {
+                let names = themes(&root);
+                (root, names)
+            })
+            .collect()
+    })
+}
+
+fn pixmap_roots() -> &'static [PathBuf] {
+    static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        vec![
+            data_home().join("pixmaps"),
+            home().join(".local/share/pixmaps"),
+            PathBuf::from("/usr/local/share/pixmaps"),
+            PathBuf::from("/usr/share/pixmaps"),
+        ]
+    })
 }
 
 fn themes(root: &Path) -> Vec<String> {
@@ -107,9 +124,8 @@ fn candidate(name: &str) -> Option<PathBuf> {
         .or_else(|| name.strip_suffix(".svg"))
         .or_else(|| name.strip_suffix(".xpm"))
         .unwrap_or(name);
-    let roots = theme_roots();
-    for root in &roots {
-        for theme in themes(root) {
+    for (root, themes) in theme_catalog() {
+        for theme in themes {
             for size in SIZES {
                 for folder in ["apps", "devices", "categories", ""] {
                     let mut path = root.join(&theme).join(size);
@@ -163,21 +179,20 @@ fn glyph(kind: Glyph) -> Icon {
 /// Look up a cached icon without touching the filesystem; the glyph is used until
 /// [`preload`] has resolved the name.
 pub fn cached(name: &str, kind: Glyph) -> Icon {
-    if let Some(icon) = cache().lock().ok().and_then(|map| map.get(name).cloned()) {
+    let map = cache().lock().ok();
+    if let Some(icon) = map.as_deref().and_then(|map| map.get(name)).cloned() {
         return icon;
     }
-    if let Some(icon) = cache()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(kind.key()).cloned())
-    {
+    if let Some(icon) = map.as_deref().and_then(|map| map.get(kind.key())).cloned() {
         return icon;
     }
     glyph(kind)
 }
 
 /// Resolve every name and store the handles so later frames only read the cache.
-pub fn preload(names: Vec<String>) {
+pub fn preload(mut names: Vec<String>) {
+    names.sort_unstable();
+    names.dedup();
     let mut resolved = Vec::with_capacity(names.len());
     for name in names {
         let icon = candidate(&name).and_then(|path| load(&path));

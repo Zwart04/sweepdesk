@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Zwart04
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SweepDesk: see LICENSE for copying terms and warranty disclaimer.
-//! SweepDesk 0.6.5 — native software inventory and reviewed uninstall.
+//! SweepDesk 0.6.6 — native software inventory and reviewed uninstall.
 
 mod catalogue;
 mod i18n;
@@ -18,24 +18,25 @@ mod update;
 mod tests;
 
 use i18n::tr;
+use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{
-    lazy,
-    button, checkbox, column, container, horizontal_space, image, row, scrollable, svg, text,
+    button, checkbox, column, container, horizontal_space, image, lazy, row, scrollable, svg, text,
     text_input, vertical_space, Column,
 };
-use iced::futures::{SinkExt, StreamExt};
-use iced::{
-    Alignment, Border, Color, ContentFit, Element, Length, Padding, Shadow, Task, Theme,
-};
+use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding, Shadow, Task, Theme};
 use model::App;
 use model::Plan;
 use prefs::Preferences;
 use std::rc::Rc;
 
-const VERSION: &str = "0.6.5";
+const VERSION: &str = "0.6.6";
 const LOGO: &[u8] = include_bytes!("../../assets/sweepdesk.png");
 const SUPPORT_URL: &str = "https://tako.id/Zwart04";
 const RELEASE_URL: &str = "https://github.com/Zwart04/sweepdesk/releases/latest";
+
+/// Braille spinner frames; one glyph per 33 ms tick reads as a smooth rotation
+/// without spawning a timer per widget.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Category {
@@ -146,7 +147,11 @@ struct Row {
 struct SweepDesk {
     prefs: Preferences,
     apps: Vec<App>,
+    search_keys: Vec<String>,
     rows: Rc<Vec<Row>>,
+    rows_version: u64,
+    counts: [usize; 4],
+    sources: Vec<(String, usize)>,
     search: String,
     category: Category,
     source: Option<String>,
@@ -186,6 +191,37 @@ fn source_list(apps: &[App]) -> Vec<(String, usize)> {
     counts
 }
 
+/// Lowercased once per scan so typing in the search box is a plain substring
+/// test instead of allocating four strings for every app on every keystroke.
+fn search_key(app: &App) -> String {
+    format!(
+        "{} {} {} {}",
+        app.name.to_lowercase(),
+        app.package.to_lowercase(),
+        app.source.to_lowercase(),
+        app.description.to_lowercase()
+    )
+}
+
+fn tally(apps: &[App], show_system: bool) -> ([usize; 4], Vec<(String, usize)>) {
+    let mut counts = [0usize; 4];
+    for app in apps {
+        let hidden = app.support && !show_system;
+        if !hidden {
+            counts[Category::All as usize] += 1;
+            if is_cli(app) {
+                counts[Category::CommandLine as usize] += 1;
+            } else {
+                counts[Category::Applications as usize] += 1;
+            }
+        }
+        if app.support {
+            counts[Category::System as usize] += 1;
+        }
+    }
+    (counts, source_list(apps))
+}
+
 fn is_cli(app: &App) -> bool {
     if app.source == "Steam"
         || (app.source == "Manual" && app.manager == "desktop-launcher")
@@ -223,48 +259,49 @@ impl SweepDesk {
     fn refilter(&mut self) {
         let query = self.search.trim().to_lowercase();
         self.rows = Rc::new(
-        self
-            .apps
-            .iter()
-            .enumerate()
-            .filter(|(_, app)| {
-                if app.support && !self.prefs.show_system && self.category != Category::System {
-                    return false;
-                }
-                match self.category {
-                    Category::All => {}
-                    Category::Applications if is_cli(app) => return false,
-                    Category::CommandLine if !is_cli(app) => return false,
-                    Category::System if !app.support => return false,
-                    _ => {}
-                }
-                if let Some(source) = &self.source {
-                    if &app.source != source {
+            self.apps
+                .iter()
+                .enumerate()
+                .filter(|(index, app)| {
+                    if app.support && !self.prefs.show_system && self.category != Category::System {
                         return false;
                     }
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                let haystack = format!(
-                    "{} {} {} {}",
-                    app.name.to_lowercase(),
-                    app.package.to_lowercase(),
-                    app.source.to_lowercase(),
-                    app.description.to_lowercase()
-                );
-                haystack.contains(&query)
-            })
-            .map(|(index, app)| Row {
-                index,
-                name: app.name.clone(),
-                subtitle: format!("{} · {}", app.package, app.source),
-                size: size_label(app.size),
-                icon: app.icon.clone(),
-                cli: is_cli(app),
-            })
-            .collect(),
+                    match self.category {
+                        Category::All => {}
+                        Category::Applications if is_cli(app) => return false,
+                        Category::CommandLine if !is_cli(app) => return false,
+                        Category::System if !app.support => return false,
+                        _ => {}
+                    }
+                    if let Some(source) = &self.source {
+                        if &app.source != source {
+                            return false;
+                        }
+                    }
+                    if query.is_empty() {
+                        return true;
+                    }
+                    self.search_keys[*index].contains(&query)
+                })
+                .map(|(index, app)| Row {
+                    index,
+                    name: app.name.clone(),
+                    subtitle: format!("{} · {}", app.package, app.source),
+                    size: size_label(app.size),
+                    icon: app.icon.clone(),
+                    cli: is_cli(app),
+                })
+                .collect(),
         );
+        self.rows_version = self.rows_version.wrapping_add(1);
+    }
+
+    /// Counts and the source list only change when the inventory or the
+    /// system-package preference does, not on every keystroke in the search box.
+    fn retally(&mut self) {
+        let (counts, sources) = tally(&self.apps, self.prefs.show_system);
+        self.counts = counts;
+        self.sources = sources;
     }
 
     fn selected_app(&self) -> Option<&App> {
@@ -276,20 +313,7 @@ impl SweepDesk {
     }
 
     fn category_count(&self, category: Category) -> usize {
-        self.apps
-            .iter()
-            .filter(|app| {
-                if app.support && !self.prefs.show_system && category != Category::System {
-                    return false;
-                }
-                match category {
-                    Category::All => true,
-                    Category::Applications => !is_cli(app),
-                    Category::CommandLine => is_cli(app),
-                    Category::System => app.support,
-                }
-            })
-            .count()
+        self.counts[category as usize]
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
@@ -308,27 +332,23 @@ impl SweepDesk {
             ));
         }
         list = list.push(vertical_space().height(14));
-        list = list.push(
-            text(tr("SOURCES"))
-                .size(10)
-                .style(muted),
-        );
+        list = list.push(text(tr("SOURCES")).size(10).style(muted));
         list = list.push(nav_row(
             tr("All Software").to_string(),
             self.apps.len(),
             self.source.is_none(),
             Message::SourceChanged(None),
         ));
-        for (source, count) in source_list(&self.apps) {
-            if count == 0 && !self.prefs.show_empty_sources {
+        for (source, count) in &self.sources {
+            if *count == 0 && !self.prefs.show_empty_sources {
                 continue;
             }
             let active = self.source.as_deref() == Some(source.as_str());
             list = list.push(nav_row(
                 source.clone(),
-                count,
+                *count,
                 active,
-                Message::SourceChanged(Some(source)),
+                Message::SourceChanged(Some(source.clone())),
             ));
         }
         list = list.push(vertical_space().height(14));
@@ -346,21 +366,33 @@ impl SweepDesk {
 
     fn list(&self) -> Element<'_, Message> {
         if self.apps.is_empty() {
-            return container(text(tr("Scanning installed software…")).size(13).style(muted))
-                .padding(24)
+            if !self.busy {
+                return container(text(tr("No software found")).size(13).style(muted))
+                    .padding(24)
+                    .into();
+            }
+            let mut list = Column::new().spacing(2).padding([10, 10]);
+            for index in 0..12 {
+                list = list.push(skeleton_row(index, self.tick));
+            }
+            return scrollable(list)
+                .height(Length::Fill)
+                .style(scroll_style)
                 .into();
         }
         if self.rows.is_empty() {
-            return container(text(tr("Try another search or choose a different source.")).size(13).style(muted))
-                .padding(24)
-                .into();
+            return container(
+                text(tr("Try another search or choose a different source."))
+                    .size(13)
+                    .style(muted),
+            )
+            .padding(24)
+            .into();
         }
         let rows = Rc::clone(&self.rows);
         let selected = self.selected;
-        let list = lazy(
-            (rows.len(), selected, icons::version()),
-            move |_| rows_view(Rc::clone(&rows), selected),
-        );
+        let key = (self.rows_version, selected, icons::version());
+        let list = lazy(key, move |_| rows_view(Rc::clone(&rows), selected));
         scrollable(list)
             .height(Length::Fill)
             .style(scroll_style)
@@ -369,12 +401,40 @@ impl SweepDesk {
 
     fn details(&self) -> Element<'_, Message> {
         let Some(app) = self.selected_app() else {
-            return container(text(tr("Select an item to see its details.")).size(12).style(muted))
-                .padding(18)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_y(Length::Fill)
-                .into();
+            if self.apps.is_empty() && self.busy {
+                let mut card = Column::new().spacing(12).padding(18);
+                card = card.push(
+                    row![
+                        bone(0, self.tick, Length::Fixed(54.0), 54.0),
+                        column![
+                            bone(1, self.tick, Length::Fixed(190.0), 13.0),
+                            bone(2, self.tick, Length::Fixed(120.0), 9.0),
+                        ]
+                        .spacing(7)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                );
+                for (index, width) in [240.0, 180.0, 300.0, 210.0, 260.0].into_iter().enumerate() {
+                    card = card.push(bone(3 + index as u64, self.tick, Length::Fixed(width), 9.0));
+                }
+                return container(card)
+                    .padding(18)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into();
+            }
+            return container(
+                text(tr("Select an item to see its details."))
+                    .size(12)
+                    .style(muted),
+            )
+            .padding(18)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
         };
         let mut card = Column::new().spacing(12).padding(18);
         card = card.push(
@@ -396,7 +456,12 @@ impl SweepDesk {
             .spacing(12)
             .align_y(Alignment::Center),
         );
-        card = card.push(container(text("")).width(Length::Fill).height(1).style(divider));
+        card = card.push(
+            container(text(""))
+                .width(Length::Fill)
+                .height(1)
+                .style(divider),
+        );
         for (label, value) in [
             (tr("Version"), app.version.clone()),
             (tr("Source"), app.source.clone()),
@@ -469,7 +534,11 @@ impl SweepDesk {
         let app = &plan.app;
         let mut body = Column::new().spacing(14).padding(22);
         body = body.push(text(tr("Remove {name}").replace("{name}", &app.name)).size(20));
-        body = body.push(text(format!("{} · {}", app.package, app.source)).size(12).style(muted));
+        body = body.push(
+            text(format!("{} · {}", app.package, app.source))
+                .size(12)
+                .style(muted),
+        );
 
         let mut steps = Column::new().spacing(7);
         if !plan.removed.is_empty() {
@@ -583,8 +652,12 @@ impl SweepDesk {
         if self.show_log {
             body = body.push(
                 container(
-                    scrollable(text(plan_details(plan, &self.plan_text)).size(10).font(iced::Font::MONOSPACE))
-                        .height(Length::Fixed(200.0)),
+                    scrollable(
+                        text(plan_details(plan, &self.plan_text))
+                            .size(10)
+                            .font(iced::Font::MONOSPACE),
+                    )
+                    .height(Length::Fixed(200.0)),
                 )
                 .padding(10)
                 .width(Length::Fill)
@@ -678,9 +751,11 @@ impl SweepDesk {
             body = body.push(text(tr("Removal failed")).size(18).style(warn));
             body = body.push(text(outcome.summary()).size(12));
             body = body.push(
-                text(tr("Nothing else was changed. Close this message to try again."))
-                    .size(11)
-                    .style(muted),
+                text(tr(
+                    "Nothing else was changed. Close this message to try again.",
+                ))
+                .size(11)
+                .style(muted),
             );
         }
         body = body.push(self.log_toggle());
@@ -732,7 +807,11 @@ impl SweepDesk {
         const CHUNK: u64 = 7;
         let cycle = SLOTS - CHUNK;
         let step = self.tick % (cycle * 2);
-        let head = if step <= cycle { step } else { cycle * 2 - step };
+        let head = if step <= cycle {
+            step
+        } else {
+            cycle * 2 - step
+        };
         let tail = SLOTS - head - CHUNK;
         container(
             row![
@@ -749,6 +828,17 @@ impl SweepDesk {
         .height(Length::Fixed(5.0))
         .style(activity_track)
         .into()
+    }
+
+    fn scan_control(&self) -> Element<'_, Message> {
+        if self.busy && self.plan.is_none() && !self.previewing {
+            text(SPINNER[(self.tick % 10) as usize])
+                .size(15)
+                .style(muted)
+                .into()
+        } else {
+            ghost(tr("Refresh"), Message::Rescan)
+        }
     }
 
     fn removal_phase(&self) -> (String, String) {
@@ -882,16 +972,25 @@ impl SweepDesk {
             for source in chunk {
                 let source = *source;
                 source_column = source_column.push(
-                    checkbox(source, draft.enabled_sources.iter().any(|item| item == source))
-                        .on_toggle(move |value| Message::ToggleSource(source.to_string(), value))
-                        .size(15)
-                        .text_size(11),
+                    checkbox(
+                        source,
+                        draft.enabled_sources.iter().any(|item| item == source),
+                    )
+                    .on_toggle(move |value| Message::ToggleSource(source.to_string(), value))
+                    .size(15)
+                    .text_size(11),
                 );
             }
             source_columns = source_columns.push(source_column);
         }
         body = body.push(text(tr("Sources")).size(12).style(muted));
-        body = body.push(container(source_columns).padding(10).width(Length::Fill).max_width(680.0).style(card));
+        body = body.push(
+            container(source_columns)
+                .padding(10)
+                .width(Length::Fill)
+                .max_width(680.0)
+                .style(card),
+        );
         body = body.push(text(tr("Extra Python folders")).size(12).style(muted));
         body = body.push(
             row![
@@ -944,10 +1043,13 @@ impl SweepDesk {
 
         container(
             column![
-                container(scrollable(container(body).max_width(760.0).center_x(Length::Fill)).style(scroll_style))
-                    .height(Length::Fill)
-                    .width(Length::Fill)
-                    .padding([8, 24]),
+                container(
+                    scrollable(container(body).max_width(760.0).center_x(Length::Fill))
+                        .style(scroll_style)
+                )
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .padding([8, 24]),
                 container(footer).width(Length::Fill).style(header_bar),
             ]
             .height(Length::Fill),
@@ -958,7 +1060,12 @@ impl SweepDesk {
         .into()
     }
 
-    fn language_button<'a>(&self, draft: &Preferences, value: &'static str, label: &'a str) -> iced::widget::Button<'a, Message> {
+    fn language_button<'a>(
+        &self,
+        draft: &Preferences,
+        value: &'static str,
+        label: &'a str,
+    ) -> iced::widget::Button<'a, Message> {
         let active = draft.language == value;
         button(text(label).size(12))
             .on_press(Message::SetLanguage(value.into()))
@@ -966,7 +1073,12 @@ impl SweepDesk {
             .style(move |theme, status| nav_style(theme, status, active))
     }
 
-    fn theme_button<'a>(&self, draft: &Preferences, value: &'static str, label: &'a str) -> iced::widget::Button<'a, Message> {
+    fn theme_button<'a>(
+        &self,
+        draft: &Preferences,
+        value: &'static str,
+        label: &'a str,
+    ) -> iced::widget::Button<'a, Message> {
         let active = draft.theme == value;
         button(text(label).size(12))
             .on_press(Message::SetTheme(value.into()))
@@ -994,7 +1106,9 @@ impl SweepDesk {
                 .content_fit(ContentFit::Contain),
             column![
                 text("SweepDesk").size(16),
-                text(tr("Your software, in one place.")).size(10).style(muted),
+                text(tr("Your software, in one place."))
+                    .size(10)
+                    .style(muted),
             ]
             .spacing(0),
         ]
@@ -1009,14 +1123,7 @@ impl SweepDesk {
                 .width(Length::Fixed(280.0))
                 .padding([7, 10])
                 .size(12),
-            ghost(
-                if self.busy && self.plan.is_none() && !self.previewing {
-                    tr("Scanning…")
-                } else {
-                    tr("Refresh")
-                },
-                Message::Rescan,
-            ),
+            self.scan_control(),
             ghost(tr("Settings"), Message::OpenSettings),
         ]
         .spacing(8)
@@ -1042,23 +1149,25 @@ impl SweepDesk {
                     .style(card),
             ]
             .spacing(10)
-            .padding(Padding { top: 10.0, right: 12.0, bottom: 0.0, left: 12.0 })
+            .padding(Padding {
+                top: 10.0,
+                right: 12.0,
+                bottom: 0.0,
+                left: 12.0,
+            })
             .height(Length::Fill)
             .into()
         };
 
-        let mut layout = Column::new().push(
-            container(header)
-                .width(Length::Fill)
-                .style(header_bar),
-        );
+        let mut layout =
+            Column::new().push(container(header).width(Length::Fill).style(header_bar));
         if let Some(banner) = self.update_banner() {
             layout = layout.push(banner);
         }
         if self.busy && self.plan.is_none() && !self.previewing {
             layout = layout.push(
-                container(text(tr("Scanning installed software…")).size(11).style(muted))
-                    .padding([6, 18])
+                container(self.activity_bar())
+                    .padding([4, 18])
                     .width(Length::Fill),
             );
         }
@@ -1073,15 +1182,24 @@ impl SweepDesk {
             layout = layout.push(
                 container(
                     row![
-                        text(error).size(11).style(warn).width(Length::Fill),
-                        button(text("×").size(13))
+                        text("⚠").size(14).style(warn),
+                        column![
+                            text(tr("Something went wrong")).size(11).style(warn),
+                            text(error).size(11).style(muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text(tr("Dismiss")).size(11))
                             .on_press(Message::DismissMessage)
-                            .padding([0, 6]),
+                            .padding([5, 12])
+                            .style(ghost_button),
                     ]
+                    .spacing(8)
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 18])
-                .width(Length::Fill),
+                .padding([8, 18])
+                .width(Length::Fill)
+                .style(warn_box),
             );
         }
         if let Some(message) = &self.message {
@@ -1143,16 +1261,19 @@ impl SweepDesk {
             .map(|release| release.version.clone())
             .unwrap_or_default();
         let body: Element<'_, Message> = match phase {
-            UpdatePhase::Checking => row![text(tr("Checking for updates…")).size(11)]
-                .align_y(Alignment::Center)
-                .into(),
+            UpdatePhase::Checking => row![
+                text(SPINNER[(self.tick % 10) as usize])
+                    .size(11)
+                    .style(muted),
+                text(tr("Checking for updates…")).size(11),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
             UpdatePhase::Available => row![
-                text(
-                    tr("SweepDesk {version} is available.")
-                        .replace("{version}", &version)
-                )
-                .size(11)
-                .width(Length::Fill),
+                text(tr("SweepDesk {version} is available.").replace("{version}", &version))
+                    .size(11)
+                    .width(Length::Fill),
                 button(text(tr("Install update")).size(11))
                     .on_press(Message::InstallUpdate)
                     .padding([5, 12])
@@ -1165,12 +1286,24 @@ impl SweepDesk {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-            UpdatePhase::Downloading => row![text(tr("Downloading update…")).size(11)]
-                .align_y(Alignment::Center)
-                .into(),
-            UpdatePhase::Installing => row![text(tr("Installing update…")).size(11)]
-                .align_y(Alignment::Center)
-                .into(),
+            UpdatePhase::Downloading => row![
+                text(SPINNER[(self.tick % 10) as usize])
+                    .size(11)
+                    .style(muted),
+                text(tr("Downloading update…")).size(11),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            UpdatePhase::Installing => row![
+                text(SPINNER[(self.tick % 10) as usize])
+                    .size(11)
+                    .style(muted),
+                text(tr("Installing update…")).size(11),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
             UpdatePhase::Done => row![
                 text(
                     tr("SweepDesk {version} installed. Restart to finish.")
@@ -1187,7 +1320,9 @@ impl SweepDesk {
             .align_y(Alignment::Center)
             .into(),
             UpdatePhase::UpToDate => row![
-                text(tr("SweepDesk is up to date.")).size(11).width(Length::Fill),
+                text(tr("SweepDesk is up to date."))
+                    .size(11)
+                    .width(Length::Fill),
                 button(text(tr("Dismiss")).size(11))
                     .on_press(Message::DismissUpdate)
                     .padding([5, 12])
@@ -1230,9 +1365,11 @@ impl SweepDesk {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Loaded(apps, warnings) => {
+                self.search_keys = apps.iter().map(search_key).collect();
                 self.apps = apps;
                 self.warning = warnings;
                 self.busy = false;
+                self.retally();
                 self.refilter();
                 if let Some(index) = self.selected {
                     if index >= self.apps.len() {
@@ -1240,10 +1377,9 @@ impl SweepDesk {
                     }
                 }
                 let names = icon_names(&self.apps);
-                Task::perform(
-                    async move { icons::preload(names) },
-                    |_| Message::IconsReady,
-                )
+                Task::perform(async move { icons::preload(names) }, |_| {
+                    Message::IconsReady
+                })
             }
             Message::IconsReady => Task::none(),
             Message::ToggleSystem(value) => {
@@ -1253,6 +1389,7 @@ impl SweepDesk {
                 }
                 self.prefs.show_system = value;
                 let _ = prefs::save(&self.prefs);
+                self.retally();
                 self.refilter();
                 Task::none()
             }
@@ -1457,7 +1594,9 @@ impl SweepDesk {
                 std::process::exit(0);
             }
             Message::OpenReleases => {
-                let _ = std::process::Command::new("xdg-open").arg(RELEASE_URL).spawn();
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(RELEASE_URL)
+                    .spawn();
                 Task::none()
             }
             Message::OpenSettings => {
@@ -1478,6 +1617,7 @@ impl SweepDesk {
                     let _ = prefs::save(&self.prefs);
                     i18n::configure(&self.prefs.language);
                     self.settings = false;
+                    self.retally();
                     self.refilter();
                 }
                 Task::none()
@@ -1547,7 +1687,11 @@ impl SweepDesk {
             }
             Message::RemoveFolder(python, value) => {
                 if let Some(draft) = self.draft.as_mut() {
-                    let list = if python { &mut draft.python_folders } else { &mut draft.manual_folders };
+                    let list = if python {
+                        &mut draft.python_folders
+                    } else {
+                        &mut draft.manual_folders
+                    };
                     list.retain(|item| item != &value);
                 }
                 Task::none()
@@ -1596,10 +1740,44 @@ impl SweepDesk {
     }
 }
 
+/// One pulsing placeholder row, shaped like a real row so the list does not
+/// jump when the scan lands. No images, no fonts: a single colored rectangle.
+fn skeleton_row(index: u64, tick: u64) -> Element<'static, Message> {
+    container(
+        row![
+            bone(index, tick, Length::Fixed(26.0), 26.0),
+            column![
+                bone(index + 1, tick, Length::Fixed(150.0), 10.0),
+                bone(index + 2, tick, Length::Fixed(96.0), 8.0),
+            ]
+            .spacing(5)
+            .width(Length::Fill),
+            bone(index + 3, tick, Length::Fixed(46.0), 8.0),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(10),
+    )
+    .padding([9, 10])
+    .into()
+}
+
+fn bone(index: u64, tick: u64, width: Length, height: f32) -> Element<'static, Message> {
+    let phase = ((tick + index * 3) % 30) as f32;
+    let depth = if phase < 15.0 { phase } else { 30.0 - phase } / 15.0;
+    container(horizontal_space())
+        .width(width)
+        .height(Length::Fixed(height))
+        .style(move |theme| bone_style(theme, depth))
+        .into()
+}
+
 /// Builds the whole inventory list. Only runs when the filter, the selection,
 /// or the icon cache change; scrolling reuses the cached widget tree.
 fn rows_view(rows: Rc<Vec<Row>>, selected: Option<usize>) -> Element<'static, Message> {
-    let mut list = Column::new().spacing(2).padding(Padding { right: 8.0, ..Padding::ZERO });
+    let mut list = Column::new().spacing(2).padding(Padding {
+        right: 8.0,
+        ..Padding::ZERO
+    });
     for row in rows.iter() {
         let active = selected == Some(row.index);
         let body = row![
@@ -1726,13 +1904,11 @@ fn items_label(count: usize) -> String {
 }
 
 fn icon_names(apps: &[App]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for app in apps {
-        if !app.icon.is_empty() && !names.contains(&app.icon) {
-            names.push(app.icon.clone());
-        }
-    }
-    names
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    apps.iter()
+        .filter(|app| !app.icon.is_empty() && seen.insert(app.icon.as_str()))
+        .map(|app| app.icon.clone())
+        .collect()
 }
 
 fn nav_row<'a>(
@@ -1744,7 +1920,10 @@ fn nav_row<'a>(
     button(
         row![
             text(label).size(12).width(Length::Fill),
-            text(count.to_string()).size(11).width(Length::Shrink).style(muted),
+            text(count.to_string())
+                .size(11)
+                .width(Length::Shrink)
+                .style(muted),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -1786,15 +1965,20 @@ fn main() -> iced::Result {
         return Ok(());
     }
     i18n::configure(&prefs.language);
+    let (counts, sources) = tally(&[], prefs.show_system);
     let mut state = SweepDesk {
         prefs,
         apps: Vec::new(),
+        search_keys: Vec::new(),
         rows: Rc::new(Vec::new()),
+        rows_version: 0,
+        counts,
+        sources,
         search: String::new(),
         category: Category::All,
         source: None,
         selected: None,
-        busy: true,
+        busy: false,
         warning: Vec::new(),
         plan: None,
         plan_text: String::new(),
@@ -1816,13 +2000,16 @@ fn main() -> iced::Result {
         release: None,
     };
     iced::application("SweepDesk", SweepDesk::update, SweepDesk::view)
-        .theme(|state: &SweepDesk| match state.draft.as_ref().unwrap_or(&state.prefs).theme.as_str() {
-            "light" => Theme::Light,
-            _ => Theme::Dark,
+        .theme(|state: &SweepDesk| {
+            match state.draft.as_ref().unwrap_or(&state.prefs).theme.as_str() {
+                "light" => Theme::Light,
+                _ => Theme::Dark,
+            }
         })
         .window(iced::window::Settings {
             size: iced::Size::new(1080.0, 720.0),
             min_size: Some(iced::Size::new(820.0, 560.0)),
+            resizable: true,
             icon: iced::window::icon::from_file_data(LOGO, None).ok(),
             platform_specific: iced::window::settings::PlatformSpecific {
                 application_id: "io.github.Zwart04.SweepDesk".into(),
@@ -1832,8 +2019,12 @@ fn main() -> iced::Result {
         })
         .antialiasing(true)
         .subscription(|state: &SweepDesk| {
-            if state.busy {
-                iced::time::every(iced::time::Duration::from_millis(90)).map(|_| Message::Tick)
+            let updating = matches!(
+                state.update.as_ref(),
+                Some(UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing)
+            );
+            if state.busy || updating {
+                iced::time::every(iced::time::Duration::from_millis(33)).map(|_| Message::Tick)
             } else {
                 iced::Subscription::none()
             }
@@ -2036,6 +2227,14 @@ fn activity_chunk(theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(theme.extended_palette().primary.base.color.into()),
         border: Border::default().rounded(3),
+        ..Default::default()
+    }
+}
+
+fn bone_style(theme: &Theme, depth: f32) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(theme.palette().text.scale_alpha(0.06 + depth * 0.08).into()),
+        border: Border::default().rounded(4),
         ..Default::default()
     }
 }
